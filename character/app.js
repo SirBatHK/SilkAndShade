@@ -834,6 +834,27 @@ function setupClothingParts(mesh) {
 
   const nFace = faceToRank.length;
   const orig = g.index.array;
+  // Shirt torso bbox (exclude sleeves) from ORIGINAL indices before reorder
+  let torsoBox = null;
+  if (shirt >= 0) {
+    const pos = g.attributes.position;
+    let xmin = 1e9, xmax = -1e9, ymin = 1e9, ymax = -1e9, zmin = 1e9, zmax = -1e9, n = 0;
+    for (const t of comps[shirt].faces) {
+      for (let k = 0; k < 3; k++) {
+        const vi = orig[t * 3 + k];
+        const x = pos.getX(vi), y = pos.getY(vi), z = pos.getZ(vi);
+        if (Math.abs(z) > 0.11) continue;
+        xmin = Math.min(xmin, x); xmax = Math.max(xmax, x);
+        ymin = Math.min(ymin, y); ymax = Math.max(ymax, y);
+        zmin = Math.min(zmin, z); zmax = Math.max(zmax, z);
+        n++;
+      }
+    }
+    if (n > 100) {
+      torsoBox = { xmin, xmax, ymin, ymax, zmin, zmax };
+      console.info('[SilkAndShade] torsoBox', n, ymin.toFixed(3), ymax.toFixed(3), 'z', zmin.toFixed(3), zmax.toFixed(3));
+    }
+  }
   const other = [], shirtIdx = [], skirtIdx = [];
   for (let t = 0; t < nFace; t++) {
     const a = orig[t * 3], b = orig[t * 3 + 1], c = orig[t * 3 + 2];
@@ -891,44 +912,135 @@ function setupClothingParts(mesh) {
     depthWrite: false,
   });
 
-  // Hip fill: modest smooth lathe body bridging stocking top ↔ shirt hem
+  // Sample stocking tone (legs) for hip fill — sheer stockings read as that tone
+  let stockingColor = new THREE.Color(0xa87a6c);
+  {
+    const legs = sampleSkinColor(mesh, faceToRank, -1, 0);
+    // Match sheer stocking look on the legs (darker than bare peach skin)
+    stockingColor = legs.clone().lerp(new THREE.Color(0x9a6e62), 0.55);
+    stockingColor.multiplyScalar(0.88);
+  }
+  console.info('[SilkAndShade] stocking', '#' + stockingColor.getHexString());
+
   const skirtComp = skirt >= 0 ? comps[skirt] : null;
   let hipFill = null;
-  if (skirtComp) {
-    const y0 = 0.54; // near stocking / upper thigh
-    const y1 = 0.66; // near shirt hem
-    const yMid = (y0 + y1) * 0.5;
-    // Character axes: X depth, Y up, Z side
-    const halfSide = Math.max(0.048, (skirtComp.zmax - skirtComp.zmin) * 0.22);
-    const halfDepth = Math.max(0.038, (skirtComp.xmax - skirtComp.xmin) * 0.32);
-    // Profile in XY (x=radius, y=height), spun around Y — then scale Z for depth
+  let bodyProxy = null;
+
+  // --- Continuous hip / pelvis fill (stocking tone), overlaps stockings + waist ---
+  {
+    // Use leg/skirt widths for a hip that matches the character, not a floating cylinder
+    const legC = comps[0]; // largest = legs
+    const yBottom = 0.50; // overlaps stocking tops
+    const yTop = 0.68;    // under shirt hem / into torso proxy
+    const yMid = (yBottom + yTop) * 0.5;
+    // Match upper-thigh width of legs (avoid skirt flare → no balloon belly)
+    const sideFromLegs = legC ? (legC.zmax - legC.zmin) * 0.42 : 0.08;
+    const halfSide = Math.max(0.058, Math.min(0.078, sideFromLegs));
+    const depthSrc = torsoBox || { xmin: -0.04, xmax: 0.06 };
+    const halfDepth = Math.max(0.044, Math.min(0.058, (depthSrc.xmax - depthSrc.xmin) * 0.42));
+    // Nearly cylindrical — gentle hip, no pregnant bulge
     const profile = [
-      new THREE.Vector2(halfSide * 0.55, -0.55), // bottom (toward legs)
-      new THREE.Vector2(halfSide * 0.85, -0.25),
-      new THREE.Vector2(halfSide * 1.00, 0.00),  // widest hip
-      new THREE.Vector2(halfSide * 0.92, 0.28),
-      new THREE.Vector2(halfSide * 0.70, 0.55), // top (toward waist)
+      new THREE.Vector2(halfSide * 0.88, -0.50),
+      new THREE.Vector2(halfSide * 0.96, -0.25),
+      new THREE.Vector2(halfSide * 1.00, 0.00),
+      new THREE.Vector2(halfSide * 0.98, 0.25),
+      new THREE.Vector2(halfSide * 0.90, 0.50),
     ];
-    const geo = new THREE.LatheGeometry(profile, 32);
-    geo.scale(1, (y1 - y0), halfDepth / halfSide); // squash depth
-    geo.computeVertexNormals();
+    const hipGeo = new THREE.LatheGeometry(profile, 56);
+    hipGeo.scale(1, (yTop - yBottom), halfDepth / halfSide);
+    hipGeo.computeVertexNormals();
     const hipMat = new THREE.MeshStandardMaterial({
-      color: skinColor,
-      roughness: 0.72,
+      color: stockingColor,
+      roughness: 0.48,
       metalness: 0.0,
       side: THREE.DoubleSide,
     });
-    hipFill = new THREE.Mesh(geo, hipMat);
-    hipFill.position.set(
-      (skirtComp.xmin + skirtComp.xmax) * 0.5 + 0.005,
-      yMid,
-      (skirtComp.zmin + skirtComp.zmax) * 0.5,
-    );
+    hipFill = new THREE.Mesh(hipGeo, hipMat);
+    hipFill.position.set(0.02, yMid, 0);
     hipFill.castShadow = true;
     hipFill.receiveShadow = true;
     hipFill.visible = false;
     hipFill.name = 'hipFill';
     mesh.add(hipFill);
+  }
+
+  // --- Bare torso + continuous arms (no collar / buttons / cuffs) ---
+  {
+    const group = new THREE.Group();
+    group.name = 'bodyProxy';
+    group.visible = false;
+
+    // Fixed proportions from skeleton (torsoBox Y can be noisy); Z/X from torsoBox if sane
+    const yNeck = 0.805;
+    const yWaist = 0.585; // meets hip fill + stocking tops
+    const yMid = (yNeck + yWaist) * 0.5;
+    let halfSide = 0.058;
+    let halfDepth = 0.050;
+    if (torsoBox && (torsoBox.ymax - torsoBox.ymin) < 0.45 && (torsoBox.ymax - torsoBox.ymin) > 0.08) {
+      halfSide = Math.max(0.050, Math.min(0.072, (torsoBox.zmax - torsoBox.zmin) * 0.58));
+      halfDepth = Math.max(0.044, Math.min(0.068, (torsoBox.xmax - torsoBox.xmin) * 0.50));
+    }
+    // Smooth torso silhouette — soft bust, no anatomical detail
+    const torsoProfile = [
+      new THREE.Vector2(halfSide * 0.82, -0.50),
+      new THREE.Vector2(halfSide * 0.90, -0.28),
+      new THREE.Vector2(halfSide * 0.98, -0.05),
+      new THREE.Vector2(halfSide * 1.00, 0.12),
+      new THREE.Vector2(halfSide * 0.92, 0.28),
+      new THREE.Vector2(halfSide * 0.70, 0.42),
+      new THREE.Vector2(halfSide * 0.40, 0.50),
+    ];
+    const torsoGeo = new THREE.LatheGeometry(torsoProfile, 56);
+    torsoGeo.scale(1, (yNeck - yWaist), halfDepth / halfSide);
+    torsoGeo.computeVertexNormals();
+    const torsoMat = new THREE.MeshStandardMaterial({
+      color: skinColor,
+      roughness: 0.68,
+      metalness: 0.0,
+      side: THREE.DoubleSide,
+    });
+    const torso = new THREE.Mesh(torsoGeo, torsoMat);
+    torso.name = 'proxyTorso';
+    torso.position.set(0.02, yMid, 0);
+    torso.castShadow = true;
+    torso.receiveShadow = true;
+    group.add(torso);
+
+    // One continuous limb mesh per arm (shoulder→wrist) to avoid doll elbow seams
+    const makeLimb = (radiusTop, radiusBot, len) => {
+      // Tapered cylinder along Y
+      const geo = new THREE.CylinderGeometry(radiusBot, radiusTop, len, 14, 6);
+      // Round the ends a bit with spheres
+      const m = new THREE.Mesh(geo, torsoMat);
+      m.castShadow = true;
+      m.receiveShadow = true;
+      return m;
+    };
+    // Upper + forearm still separate but heavily overlapping + same radius near elbow
+    const makeCap = (r, len) => {
+      const geo = new THREE.CapsuleGeometry(r, Math.max(0.02, len - r * 2), 6, 14);
+      const m = new THREE.Mesh(geo, torsoMat);
+      m.castShadow = true;
+      m.receiveShadow = true;
+      return m;
+    };
+    // Thicker, longer capsules with intentional overlap at joints
+    const L_upper = makeCap(0.020, 0.22);
+    const L_fore = makeCap(0.017, 0.20);
+    const R_upper = makeCap(0.020, 0.22);
+    const R_fore = makeCap(0.017, 0.20);
+    const L_shoulder = makeCap(0.024, 0.08);
+    const R_shoulder = makeCap(0.024, 0.08);
+    L_upper.name = 'proxyLUpper'; L_fore.name = 'proxyLFore';
+    R_upper.name = 'proxyRUpper'; R_fore.name = 'proxyRFore';
+    L_shoulder.name = 'proxyLShoulder'; R_shoulder.name = 'proxyRShoulder';
+    group.add(L_upper, L_fore, R_upper, R_fore, L_shoulder, R_shoulder);
+
+    mesh.add(group);
+    bodyProxy = {
+      group, torso, L_upper, L_fore, R_upper, R_fore, L_shoulder, R_shoulder,
+      torsoMat, yWaist, yNeck,
+    };
   }
 
   mesh.material = [origMat, skinMat, hideMat];
@@ -940,36 +1052,118 @@ function setupClothingParts(mesh) {
     hideMat,
     origMat,
     hipFill,
+    bodyProxy,
     skinColor,
+    stockingColor,
     comps,
+    torsoBox,
   };
   applyClothingState();
   return clothingParts;
 }
 
+function placeCapsule(mesh, a, b, nominalLen, overlap = 0.12) {
+  // Extend slightly past endpoints so neighboring capsules blend
+  const dir = b.clone().sub(a);
+  const len0 = dir.length();
+  if (len0 < 1e-5) { mesh.visible = false; return; }
+  dir.normalize();
+  const a2 = a.clone().addScaledVector(dir, -len0 * overlap * 0.5);
+  const b2 = b.clone().addScaledVector(dir, len0 * overlap * 0.5);
+  const mid = a2.clone().add(b2).multiplyScalar(0.5);
+  const len = a2.distanceTo(b2);
+  mesh.position.copy(mid);
+  mesh.visible = true;
+  const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+  mesh.quaternion.copy(q);
+  const sy = Math.max(0.4, len / Math.max(0.01, nominalLen));
+  mesh.scale.set(1.05, sy, 1.05);
+}
+
+function updateBodyProxy() {
+  const proxy = clothingParts?.bodyProxy;
+  if (!proxy || !bodyMesh?.skeleton) return;
+  bodyMesh.updateMatrixWorld(true);
+  const bones = bodyMesh.skeleton.bones;
+  const byName = Object.fromEntries(bones.map((b) => [b.name, b]));
+  const localOf = (bone) => {
+    if (!bone) return null;
+    const w = new THREE.Vector3().setFromMatrixPosition(bone.matrixWorld);
+    return bodyMesh.worldToLocal(w);
+  };
+
+  const hip = localOf(byName.Hip || byName.Pelvis || byName.Waist);
+  const spine2 = localOf(byName.Spine02 || byName.Spine01);
+  const neck = localOf(byName.NeckTwist01 || byName.NeckTwist02 || byName.Head);
+  if (hip && neck) {
+    const top = neck;
+    const bot = hip.clone();
+    // Keep torso spanning waist→neck; nudge center toward chest
+    const mid = bot.clone().lerp(top, 0.55);
+    if (spine2) mid.lerp(spine2, 0.25);
+    proxy.torso.position.set(mid.x + 0.008, mid.y, mid.z);
+    const span = Math.max(0.12, top.y - bot.y);
+    const baseSpan = Math.max(0.12, proxy.yNeck - proxy.yWaist);
+    proxy.torso.scale.set(1, span / baseSpan, 1);
+  }
+
+  const placeArm = (clav, upper, fore, hand, shoulderMesh, upperMesh, foreMesh) => {
+    const c = localOf(clav);
+    const u = localOf(upper);
+    const f = localOf(fore);
+    const h = localOf(hand);
+    if (c && u) placeCapsule(shoulderMesh, c, u, 0.06);
+    else shoulderMesh.visible = false;
+    if (u && f) placeCapsule(upperMesh, u, f, 0.18);
+    else upperMesh.visible = false;
+    if (f && h) placeCapsule(foreMesh, f, h, 0.15);
+    else foreMesh.visible = false;
+  };
+
+  placeArm(
+    byName.L_Clavicle, byName.L_Upperarm, byName.L_Forearm, byName.L_Hand,
+    proxy.L_shoulder, proxy.L_upper, proxy.L_fore,
+  );
+  placeArm(
+    byName.R_Clavicle, byName.R_Upperarm, byName.R_Forearm, byName.R_Hand,
+    proxy.R_shoulder, proxy.R_upper, proxy.R_fore,
+  );
+}
+
 function applyClothingState() {
   if (!clothingParts || !bodyMesh) return;
   const g = bodyMesh.geometry;
-  const { ranges, hipFill, skinMat, skinColor } = clothingParts;
+  const { ranges, hipFill, bodyProxy, skinMat, skinColor, stockingColor } = clothingParts;
   g.clearGroups();
   if (ranges.other.count) g.addGroup(ranges.other.start, ranges.other.count, MAT_ORIG);
-  // Shirt kept as geometry but recolored to smooth skin (arms stay connected; modest, no extra anatomy)
+  // Hide shirt entirely — proxy provides bare torso/arms (no collar/buttons)
   if (ranges.shirt.count) {
-    g.addGroup(ranges.shirt.start, ranges.shirt.count, removeShirt ? MAT_SKIN : MAT_ORIG);
+    g.addGroup(ranges.shirt.start, ranges.shirt.count, removeShirt ? MAT_HIDE : MAT_ORIG);
   }
   if (ranges.skirt.count) {
     g.addGroup(ranges.skirt.start, ranges.skirt.count, removeSkirt ? MAT_HIDE : MAT_ORIG);
   }
-  if (hipFill) {
-    hipFill.visible = !!removeSkirt;
-    if (hipFill.material && skinColor) {
-      hipFill.material.color.copy(skinColor);
+
+  if (bodyProxy) {
+    bodyProxy.group.visible = !!removeShirt;
+    if (removeShirt) {
+      if (bodyProxy.torsoMat && skinColor) bodyProxy.torsoMat.color.copy(skinColor);
+      updateBodyProxy();
     }
   }
-  // Ensure skin material stays a readable mid peach (not chalk white under ACES)
+
+  if (hipFill) {
+    // Only when skirt is off — overlaps torso bottom and stocking tops
+    hipFill.visible = !!removeSkirt;
+    if (hipFill.material && stockingColor) {
+      hipFill.material.color.copy(stockingColor);
+      hipFill.material.roughness = 0.55;
+    }
+  }
+
   if (skinMat && skinColor) {
     skinMat.color.copy(skinColor);
-    skinMat.roughness = 0.78;
+    skinMat.roughness = 0.72;
     skinMat.metalness = 0;
     skinMat.map = null;
   }
