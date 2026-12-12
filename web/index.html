@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="description" content="Silk and Shade 布料破口預覽：網頁版，毋須 Unity。改編自 csdjk/LcL-SilkAndShade（MIT）。">
+  <meta name="theme-color" content="#1b1830">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22><rect width=%2232%22 height=%2232%22 rx=%227%22 fill=%22%23413b6b%22/><path d=%22M18 3l-3 8 4 3-6 4 3 4-5 6 6-2 4-6-3-3 5-5-4-3z%22 fill=%22%23161325%22 stroke=%22%23ffd59c%22 stroke-width=%221.2%22/></svg>">
+  <title>絲與影 · 布料破口預覽</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="app">
+    <header class="head">
+      <p class="eyebrow">Silk and Shade</p>
+      <h1>絲與影 · 布料破口預覽</h1>
+      <p class="sub">網頁版，唔使開 Unity。調力度同拉力方向，睇破口點樣變。</p>
+    </header>
+
+    <section class="stage" aria-label="布料樣本">
+      <div class="canvas-wrap">
+        <canvas id="swatch" width="512" height="512" aria-label="512 像素布料樣本，可以喺上面拖動嚟設定拉力方向"></canvas>
+        <div id="dragHint" class="drag-hint" hidden></div>
+      </div>
+      <p id="dims" class="dims" aria-live="polite"></p>
+      <p class="legend">網格 10 mm　/　0° 向右，90° 向上　·　喺圖上面拖動可以設定拉力方向</p>
+    </section>
+
+    <section class="panel" aria-label="控制">
+      <div class="row seed-row">
+        <label for="seed">種子 Seed</label>
+        <div class="seed-controls">
+          <input id="seed" type="number" step="1" value="42" inputmode="numeric">
+          <button id="next" type="button">下一個</button>
+          <button id="random" type="button" class="ghost" title="隨機種子">隨機</button>
+        </div>
+      </div>
+
+      <div class="row">
+        <label for="strength">力度 <output id="strengthOut" for="strength">0.72</output></label>
+        <input id="strength" type="range" min="0" max="1" step="0.01" value="0.72">
+      </div>
+
+      <div class="row">
+        <label for="angle">拉力角度 <output id="angleOut" for="angle">25°</output></label>
+        <input id="angle" type="range" min="-180" max="180" step="1" value="25">
+      </div>
+
+      <div class="row toggle-row">
+        <label for="net">對齊網紋線（網襪）</label>
+        <input id="net" type="checkbox" role="switch">
+      </div>
+
+      <div class="row presets">
+        <span class="preset-label">參考設定</span>
+        <button type="button" class="chip" data-seed="42">Seed 42</button>
+        <button type="button" class="chip" data-seed="43">Seed 43</button>
+        <button id="save" type="button" class="chip">儲存 PNG</button>
+      </div>
+    </section>
+
+    <footer class="foot">
+      <p>改編自 <a href="https://github.com/csdjk/LcL-SilkAndShade" rel="noopener">csdjk/LcL-SilkAndShade</a>（MIT 許可，© 2026 Li ChangLong）入面嘅 Unity 編輯器工具 <code>SilkFabricPreview</code> 同 <code>TearProfile</code>。呢一頁冇用任何角色模型、貼圖或者第三方素材。</p>
+      <p><a href="https://github.com/SirBatHK/SilkAndShade" rel="noopener">原始碼：SirBatHK/SilkAndShade</a>　·　<a href="README.md">網頁版說明</a></p>
+    </footer>
+  </main>
+  <script src="fabric.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
