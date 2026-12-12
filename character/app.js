@@ -861,7 +861,7 @@ function setupClothingParts(mesh) {
       const underShell = cy >= 0.660 && cy < 0.788
         && Math.abs(cx - TORSO_CX) < 0.068 && Math.abs(cz) < 0.112;
       if (cy >= COLLAR_Y) shirtCollar.push(a, b, c);
-      else if (underShell || (cy > 0.812 && Math.abs(cz) < 0.07)) shirtHide.push(a, b, c);
+      else if (underShell || (cy < 0.700 && Math.abs(cz) < 0.115) || (cy > 0.812 && Math.abs(cz) < 0.07)) shirtHide.push(a, b, c);
       else shirtBody.push(a, b, c);
     } else if (skirt >= 0 && rank === skirt) {
       skirtIdx.push(a, b, c);
