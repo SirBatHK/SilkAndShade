@@ -2,12 +2,33 @@
 <html lang="zh-HK">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="refresh" content="0; url=web/">
-  <link rel="canonical" href="web/">
-  <title>絲與影 · 布料破口預覽</title>
-  <script>location.replace('web/' + location.search + location.hash);</script>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="description" content="絲與影 · 角色布料預覽同破口樣本。改編自 csdjk/LcL-SilkAndShade（MIT）。">
+  <meta name="theme-color" content="#e8e6e1">
+  <link rel="canonical" href="character/">
+  <title>絲與影 · Silk and Shade</title>
+  <style>
+    :root { font-family: "PingFang HK","Noto Sans HK",sans-serif; color:#1c1a22; background:#e8e6e1; }
+    body { max-width: 40rem; margin: 12vh auto; padding: 0 1.25rem; line-height: 1.55; }
+    h1 { font-size: 1.4rem; margin-bottom: 0.4rem; }
+    a { color: #8b2e3b; }
+    .card { background:#fff; border:1px solid #d5d1c8; border-radius:14px; padding:1rem 1.1rem; margin:1rem 0; }
+  </style>
+  <script>
+    // Prefer character viewer; keep ?app=web for the fabric swatch
+    (function () {
+      var q = new URLSearchParams(location.search);
+      if (q.get('app') === 'web') location.replace('web/' + location.hash);
+      else location.replace('character/' + location.search + location.hash);
+    })();
+  </script>
 </head>
 <body>
-  <p><a href="web/">絲與影 · 布料破口預覽</a></p>
+  <h1>絲與影 · Silk and Shade</h1>
+  <p>改編自 <a href="https://github.com/csdjk/LcL-SilkAndShade">csdjk/LcL-SilkAndShade</a>（MIT）。</p>
+  <div class="card">
+    <p><a href="character/">角色預覽（GLB + 破口貼花）</a></p>
+    <p><a href="web/">布料破口樣本預覽</a></p>
+  </div>
 </body>
 </html>

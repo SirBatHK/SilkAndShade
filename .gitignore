@@ -43,3 +43,8 @@ __pycache__/
 /Assets/Resources/Stockings/Glove.meta
 /Tools/ambience/takes/
 /ProjectSettings/boot.config
+
+node_modules/
+.DS_Store
+*.log
+
