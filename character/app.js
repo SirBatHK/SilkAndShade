@@ -95,17 +95,27 @@ let albedoCanvas = null;
 let albedoCtx = null;
 let albedoTexture = null;
 let albedoBackup = null; // ImageData snapshot of clean albedo
+let legUvMask = null; // Uint8Array w*h, 1 = stocking/leg texel
 const tearHistory = []; // ImageData snapshots for undo
 let seedCounter = 100;
-// Skin joint indices for legs (from GLB skin joints order)
-const LEG_JOINTS = new Set([3,4,5,6,7,8,9,10, 11,12,13,14,15,16,17,18]); // L/R thigh,calf,foot,twists
-
 let tearMode = false;
 let dragging = false;
 let dragStart = null;
 
 const raycaster = new THREE.Raycaster();
 const pointer = new THREE.Vector2();
+
+// Skin joint indices from this GLB's skins[0].joints order
+const THIGH_CALF_JOINTS = new Set([
+  3, 4, 7, 8, 9, 10, // L_Thigh, L_Calf, L_CalfTwist*, L_ThighTwist*
+  11, 12, 13, 14, 17, 18, // R_Thigh, R_ThighTwist*, R_Calf, R_CalfTwist*
+]);
+const FOOT_JOINTS = new Set([5, 6, 15, 16]); // feet/toes — height band only, not primary tear targets
+const ARM_JOINTS = new Set([
+  25, 26, 27, 28, 29, 30, 31, 32, // L arm
+  33, 34, 35, 36, 37, 38, 39, 40, // R arm
+]);
+const LEG_JOINTS = new Set([...THIGH_CALF_JOINTS, ...FOOT_JOINTS]);
 
 function resize() {
   const w = canvas.clientWidth || window.innerWidth;
@@ -134,24 +144,56 @@ function ndcFromEvent(ev) {
   return { sx: x * rect.width, sy: y * rect.height };
 }
 
-function faceIsLeg(face) {
-  if (!bodyMesh || !face || !bodyMesh.geometry) return false;
-  // GLTFLoader uses skinIndex / skinWeight
+function vertexLegWeight(vi) {
   const ji = bodyMesh.geometry.attributes.skinIndex;
   const wi = bodyMesh.geometry.attributes.skinWeight;
-  if (!ji || !wi) return true; // fallback: allow
-  const idx = [face.a, face.b, face.c];
-  let leg = 0;
-  for (const v of idx) {
-    let wLeg = 0;
-    for (let k = 0; k < 4; k++) {
-      const j = ji.getX ? (k===0?ji.getX(v):k===1?ji.getY(v):k===2?ji.getZ(v):ji.getW(v)) : ji.array[v*4+k];
-      const w = wi.getX ? (k===0?wi.getX(v):k===1?wi.getY(v):k===2?wi.getZ(v):wi.getW(v)) : wi.array[v*4+k];
-      if (LEG_JOINTS.has(j | 0)) wLeg += w;
-    }
-    if (wLeg > 0.35) leg++;
+  if (!ji || !wi) return 0;
+  let wLeg = 0, wArm = 0, wThighCalf = 0;
+  for (let k = 0; k < 4; k++) {
+    const j = (k === 0 ? ji.getX(vi) : k === 1 ? ji.getY(vi) : k === 2 ? ji.getZ(vi) : ji.getW(vi)) | 0;
+    const w = k === 0 ? wi.getX(vi) : k === 1 ? wi.getY(vi) : k === 2 ? wi.getZ(vi) : wi.getW(vi);
+    if (LEG_JOINTS.has(j)) wLeg += w;
+    if (THIGH_CALF_JOINTS.has(j)) wThighCalf += w;
+    if (ARM_JOINTS.has(j)) wArm += w;
   }
-  return leg >= 2;
+  return { wLeg, wArm, wThighCalf };
+}
+
+function faceIsStocking(face) {
+  if (!bodyMesh || !face || !bodyMesh.geometry) return false;
+  const idx = [face.a, face.b, face.c];
+  let ok = 0;
+  for (const v of idx) {
+    const { wThighCalf, wArm } = vertexLegWeight(v);
+    // Must be mostly thigh/calf, and not arm
+    if (wThighCalf > 0.45 && wArm < 0.2) ok++;
+  }
+  return ok >= 2;
+}
+
+/** World-space Y after skinning — use raycast hit.point.y (already skinned). */
+function inStockingHeight(worldY) {
+  return worldY >= STOCKING_Y_MIN && worldY <= STOCKING_Y_MAX;
+}
+
+function sampleAlbedo(uv) {
+  if (!albedoCtx || !albedoCanvas) return null;
+  const x = Math.max(0, Math.min(albedoCanvas.width - 1, Math.floor(uv.x * albedoCanvas.width)));
+  const y = Math.max(0, Math.min(albedoCanvas.height - 1, Math.floor((1 - uv.y) * albedoCanvas.height)));
+  const d = albedoCtx.getImageData(x, y, 1, 1).data;
+  return { r: d[0], g: d[1], b: d[2] };
+}
+
+/** Nude sheer stockings / skin: reject white shirt & red plaid. */
+function isStockingTexel(rgb) {
+  if (!rgb) return false;
+  const { r, g, b } = rgb;
+  if (r > 120 && r > g * 1.25 && r > b * 1.25) return false; // plaid
+  if (r > 200 && g > 200 && b > 200) return false; // shirt
+  if (r < 45 && g < 45 && b < 45) return false; // hair/shoes
+  const max = Math.max(r, g, b), min = Math.min(r, g, b);
+  const warm = r >= g - 5 && r >= b - 10;
+  return warm && max > 70 && min > 40 && (max - min) < 90;
 }
 
 function pickStocking(ev) {
@@ -161,9 +203,16 @@ function pickStocking(ev) {
   const hits = raycaster.intersectObject(bodyMesh, true);
   if (!hits.length) return null;
   const hit = hits[0];
-  if (hit.point.y < STOCKING_Y_MIN || hit.point.y > STOCKING_Y_MAX) return null;
+  // hit.point is in world space after skinned raycast
+  if (!inStockingHeight(hit.point.y)) return null;
   if (!hit.uv) return null;
-  if (hit.face && !faceIsLeg(hit.face)) return null;
+  if (!hit.face || !faceIsStocking(hit.face)) return null;
+  // Reject if UV is outside the precomputed leg mask
+  if (legUvMask && albedoCanvas) {
+    const mx = Math.max(0, Math.min(albedoCanvas.width - 1, Math.floor(hit.uv.x * albedoCanvas.width)));
+    const my = Math.max(0, Math.min(albedoCanvas.height - 1, Math.floor((1 - hit.uv.y) * albedoCanvas.height)));
+    if (!legUvMask[my * albedoCanvas.width + mx]) return null;
+  }
   const rgb = sampleAlbedo(hit.uv);
   if (!isStockingTexel(rgb)) return null;
   return {
@@ -173,6 +222,75 @@ function pickStocking(ev) {
     y: hit.point.y,
     rgb,
   };
+}
+
+/** Build binary mask of atlas texels owned by thigh/calf-weighted vertices (dilated). */
+function buildLegUvMask() {
+  if (!bodyMesh || !albedoCanvas) return;
+  const w = albedoCanvas.width;
+  const h = albedoCanvas.height;
+  const mask = new Uint8Array(w * h);
+  const geo = bodyMesh.geometry;
+  const uv = geo.attributes.uv;
+  const index = geo.index;
+  const mark = (u, v) => {
+    const x = Math.max(0, Math.min(w - 1, Math.round(u * (w - 1))));
+    const y = Math.max(0, Math.min(h - 1, Math.round((1 - v) * (h - 1))));
+    mask[y * w + x] = 1;
+  };
+  const triOk = (a, b, c) => {
+    const wa = vertexLegWeight(a), wb = vertexLegWeight(b), wc = vertexLegWeight(c);
+    const thigh = (wa.wThighCalf > 0.4) + (wb.wThighCalf > 0.4) + (wc.wThighCalf > 0.4);
+    const arm = (wa.wArm > 0.25) + (wb.wArm > 0.25) + (wc.wArm > 0.25);
+    return thigh >= 2 && arm === 0;
+  };
+  const paintTri = (a, b, c) => {
+    if (!triOk(a, b, c)) return;
+    // rasterize UV triangle coarsely
+    const uvs = [
+      [uv.getX(a), uv.getY(a)],
+      [uv.getX(b), uv.getY(b)],
+      [uv.getX(c), uv.getY(c)],
+    ];
+    const u0 = Math.min(uvs[0][0], uvs[1][0], uvs[2][0]);
+    const u1 = Math.max(uvs[0][0], uvs[1][0], uvs[2][0]);
+    const v0 = Math.min(uvs[0][1], uvs[1][1], uvs[2][1]);
+    const v1 = Math.max(uvs[0][1], uvs[1][1], uvs[2][1]);
+    const stepsU = Math.max(2, Math.ceil((u1 - u0) * w));
+    const stepsV = Math.max(2, Math.ceil((v1 - v0) * h));
+    for (let i = 0; i <= stepsU; i++) {
+      for (let j = 0; j <= stepsV; j++) {
+        const su = i / stepsU, sv = j / stepsV;
+        // barycentric-ish cover via edges + interior samples
+        const u = u0 + (u1 - u0) * su;
+        const v = v0 + (v1 - v0) * sv;
+        mark(u, v);
+      }
+    }
+    for (const [u, v] of uvs) mark(u, v);
+  };
+  if (index) {
+    for (let i = 0; i < index.count; i += 3) {
+      paintTri(index.getX(i), index.getX(i + 1), index.getX(i + 2));
+    }
+  } else {
+    for (let i = 0; i < uv.count; i += 3) paintTri(i, i + 1, i + 2);
+  }
+  // Dilate a few pixels so stamps near island edges still clip to legs
+  const dilate = 3;
+  const copy = mask.slice();
+  for (let y = dilate; y < h - dilate; y++) {
+    for (let x = dilate; x < w - dilate; x++) {
+      if (!copy[y * w + x]) continue;
+      for (let dy = -dilate; dy <= dilate; dy++) {
+        for (let dx = -dilate; dx <= dilate; dx++) {
+          mask[(y + dy) * w + (x + dx)] = 1;
+        }
+      }
+    }
+  }
+  legUvMask = mask;
+  console.info('[SilkAndShade] leg UV mask texels', mask.reduce((a, b) => a + b, 0));
 }
 
 /** Build a tear stamp canvas (transparent outside the silhouette). */
@@ -207,60 +325,64 @@ function makeTearStamp(strength, angleDeg, scale, seed) {
   return { canvas: c, dimensions: swatch.dimensions };
 }
 
-function sampleAlbedo(uv) {
-  if (!albedoCtx || !albedoCanvas) return null;
-  const x = Math.max(0, Math.min(albedoCanvas.width - 1, Math.floor(uv.x * albedoCanvas.width)));
-  const y = Math.max(0, Math.min(albedoCanvas.height - 1, Math.floor((1 - uv.y) * albedoCanvas.height)));
-  const d = albedoCtx.getImageData(x, y, 1, 1).data;
-  return { r: d[0], g: d[1], b: d[2] };
-}
-
-/** Nude sheer stockings / skin: reject white shirt & red plaid. */
-function isStockingTexel(rgb) {
-  if (!rgb) return false;
-  const { r, g, b } = rgb;
-  // red plaid
-  if (r > 120 && r > g * 1.25 && r > b * 1.25) return false;
-  // near-white shirt
-  if (r > 200 && g > 200 && b > 200) return false;
-  // dark hair / shoes
-  if (r < 45 && g < 45 && b < 45) return false;
-  // beige / nude / soft pink skin-stocking
-  const max = Math.max(r, g, b), min = Math.min(r, g, b);
-  const warm = r >= g - 5 && r >= b - 10;
-  return warm && max > 70 && min > 40 && (max - min) < 90;
-}
-
 function stampTearAtUv(uv, strength, angleDeg, scale) {
   if (!albedoCtx || !albedoCanvas) return false;
   const seed = (seedCounter++ * 97 + 13) | 0;
   const { canvas: stamp, dimensions } = makeTearStamp(strength, angleDeg, scale, seed);
 
-  // Save for undo
   tearHistory.push(albedoCtx.getImageData(0, 0, albedoCanvas.width, albedoCanvas.height));
   if (tearHistory.length > 20) tearHistory.shift();
 
   const w = albedoCanvas.width;
   const h = albedoCanvas.height;
-  // glTF UV: V=0 at bottom → canvas Y = (1-v)*h
   const cx = uv.x * w;
   const cy = (1 - uv.y) * h;
 
-  // Stamp size in texels: TearProfile is ~20–40 mm; atlas covers whole body ~1.8 m tall → rough scale
-  const basePx = Math.max(90, Math.min(w, h) * 0.07 * scale);
+  const basePx = Math.max(70, Math.min(w, h) * 0.055 * scale);
   const aspect = (dimensions.maxWidthMm || 20) / Math.max(1, dimensions.heightMm || 30);
   const stampW = basePx * Math.max(0.7, Math.min(1.6, aspect * 1.2));
   const stampH = basePx;
 
-  albedoCtx.save();
-  albedoCtx.translate(cx, cy);
-  albedoCtx.rotate((-angleDeg * Math.PI) / 180);
-  albedoCtx.beginPath();
-  albedoCtx.ellipse(0, 0, stampW * 0.52, stampH * 0.52, 0, 0, Math.PI * 2);
-  albedoCtx.clip();
-  albedoCtx.globalCompositeOperation = 'source-over';
-  albedoCtx.drawImage(stamp, -stampW / 2, -stampH / 2, stampW, stampH);
-  albedoCtx.restore();
+  // Draw stamp to temp canvas, then copy only pixels inside legUvMask
+  const tmp = document.createElement('canvas');
+  tmp.width = w;
+  tmp.height = h;
+  const tctx = tmp.getContext('2d');
+  tctx.save();
+  tctx.translate(cx, cy);
+  tctx.rotate((-angleDeg * Math.PI) / 180);
+  tctx.beginPath();
+  tctx.ellipse(0, 0, stampW * 0.52, stampH * 0.52, 0, 0, Math.PI * 2);
+  tctx.clip();
+  tctx.drawImage(stamp, -stampW / 2, -stampH / 2, stampW, stampH);
+  tctx.restore();
+
+  const stamped = tctx.getImageData(
+    Math.max(0, Math.floor(cx - stampW)),
+    Math.max(0, Math.floor(cy - stampH)),
+    Math.min(w, Math.ceil(stampW * 2)),
+    Math.min(h, Math.ceil(stampH * 2)),
+  );
+  const ox = Math.max(0, Math.floor(cx - stampW));
+  const oy = Math.max(0, Math.floor(cy - stampH));
+  const dest = albedoCtx.getImageData(ox, oy, stamped.width, stamped.height);
+  for (let py = 0; py < stamped.height; py++) {
+    for (let px = 0; px < stamped.width; px++) {
+      const i = (py * stamped.width + px) * 4;
+      const a = stamped.data[i + 3];
+      if (a < 8) continue;
+      const gx = ox + px;
+      const gy = oy + py;
+      if (gx < 0 || gy < 0 || gx >= w || gy >= h) continue;
+      if (legUvMask && !legUvMask[gy * w + gx]) continue; // never paint outside leg charts
+      const da = a / 255;
+      dest.data[i] = Math.round(stamped.data[i] * da + dest.data[i] * (1 - da));
+      dest.data[i + 1] = Math.round(stamped.data[i + 1] * da + dest.data[i + 1] * (1 - da));
+      dest.data[i + 2] = Math.round(stamped.data[i + 2] * da + dest.data[i + 2] * (1 - da));
+      dest.data[i + 3] = 255;
+    }
+  }
+  albedoCtx.putImageData(dest, ox, oy);
 
   albedoTexture.needsUpdate = true;
   if (bodyMesh) {
@@ -386,6 +508,25 @@ function frameObject(obj) {
   console.info('[SilkAndShade] bounds', box2.min.toArray(), box2.max.toArray());
 }
 
+
+/** Lower both upper arms from T-pose toward the sides (reference: arms relaxed). */
+function poseArmsDown() {
+  if (!bodyMesh || !bodyMesh.skeleton) return;
+  const bones = bodyMesh.skeleton.bones;
+  const byName = Object.fromEntries(bones.map((b) => [b.name, b]));
+  const L = byName.L_Upperarm;
+  const R = byName.R_Upperarm;
+  // Empirically: local Z swing folds T-pose arms down beside the torso on this Tripo rig.
+  if (L) L.rotateZ(THREE.MathUtils.degToRad(-112));
+  if (R) R.rotateZ(THREE.MathUtils.degToRad(112));
+  const LF = byName.L_Forearm;
+  const RF = byName.R_Forearm;
+  if (LF) LF.rotateY(THREE.MathUtils.degToRad(10));
+  if (RF) RF.rotateY(THREE.MathUtils.degToRad(-10));
+  bodyMesh.skeleton.update();
+  bodyMesh.updateMatrixWorld(true);
+}
+
 function prepareAlbedo(mesh) {
   const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
   if (!mat || !mat.map || !mat.map.image) {
@@ -411,6 +552,7 @@ function prepareAlbedo(mesh) {
   if (mat.map.wrapT != null) albedoTexture.wrapT = mat.map.wrapT;
   mat.map = albedoTexture;
   mat.needsUpdate = true;
+  buildLegUvMask();
 }
 
 function prepareMesh(root) {
@@ -437,6 +579,7 @@ loader.load(
     characterRoot = gltf.scene;
     prepareMesh(characterRoot);
     scene.add(characterRoot);
+    poseArmsDown();
     frameObject(characterRoot);
     // Albedo image may need a tick to decode
     const tryAlbedo = () => {
@@ -472,5 +615,7 @@ window.__silk = {
   get bodyMesh() { return bodyMesh; },
   get albedoCanvas() { return albedoCanvas; },
   stampTearAtUv, clearTears, undoTear, setTearMode, pickStocking,
+  faceIsStocking, buildLegUvMask, poseArmsDown,
+  get legUvMask() { return legUvMask; },
   STOCKING_Y_MIN, STOCKING_Y_MAX, tearHistory,
 };

@@ -22,16 +22,21 @@ html, body {
 body { display: flex; flex-direction: column; }
 
 .top {
-  position: absolute; z-index: 5; left: 0; right: 0; top: 0;
-  padding: calc(12px + var(--safe-t)) 16px 8px;
+  position: absolute; z-index: 5; left: 12px; right: auto; top: 0;
+  max-width: min(280px, 42vw);
+  padding: calc(10px + var(--safe-t)) 12px 8px;
   pointer-events: none;
-  text-align: center;
+  text-align: left;
 }
 .top h1 {
-  margin: 0; font-size: 1.05rem; font-weight: 650; letter-spacing: 0.02em;
+  margin: 0; font-size: 0.92rem; font-weight: 650; letter-spacing: 0.02em;
 }
 .top .sub {
-  margin: 4px 0 0; font-size: 0.82rem; color: var(--muted);
+  margin: 4px 0 0; font-size: 0.72rem; color: var(--muted);
+  display: none; /* full credit lives in foot-links; keep header short */
+}
+@media (min-width: 900px) {
+  .top .sub { display: block; }
 }
 .top a { color: var(--accent); pointer-events: auto; }
 
@@ -112,11 +117,24 @@ button:active { transform: translateY(1px); }
 }
 
 .foot-links {
-  position: absolute; z-index: 5; top: calc(52px + var(--safe-t)); left: 0; right: 0;
-  text-align: center; font-size: 0.75rem; color: var(--muted);
+  position: absolute; z-index: 5;
+  left: 12px; right: auto; bottom: calc(12px + var(--safe-b));
+  top: auto;
+  text-align: left; font-size: 0.72rem; color: var(--muted);
   pointer-events: none;
+  max-width: min(260px, 40vw);
+  line-height: 1.4;
+  background: #ffffffcc;
+  backdrop-filter: blur(6px);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 6px 10px;
 }
 .foot-links a { color: var(--muted); pointer-events: auto; }
+@media (min-width: 900px) {
+  .foot-links { bottom: calc(16px + var(--safe-b)); }
+  .hud { bottom: calc(16px + var(--safe-b)); }
+}
 
 @media (max-width: 640px) {
   .top h1 { font-size: 0.95rem; }
