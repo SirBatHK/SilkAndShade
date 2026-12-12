@@ -6,6 +6,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { DecalGeometry } from 'three/addons/geometries/DecalGeometry.js';
 
 const canvas = document.getElementById('viewport');
 const loadingEl = document.getElementById('loading');
@@ -97,6 +98,7 @@ let albedoTexture = null;
 let albedoBackup = null; // ImageData snapshot of clean albedo
 let legUvMask = null; // Uint8Array w*h, 1 = stocking/leg texel
 const tearHistory = []; // ImageData snapshots for undo
+const decalMeshes = []; // world-space tear decals (visible on tiny UV islands)
 let seedCounter = 100;
 let tearMode = false;
 let dragging = false;
@@ -184,16 +186,41 @@ function sampleAlbedo(uv) {
   return { r: d[0], g: d[1], b: d[2] };
 }
 
-/** Nude sheer stockings / skin: reject white shirt & red plaid. */
+/** Nude sheer stockings / skin: reject white shirt, red plaid, hair, shoes. */
 function isStockingTexel(rgb) {
   if (!rgb) return false;
   const { r, g, b } = rgb;
-  if (r > 120 && r > g * 1.25 && r > b * 1.25) return false; // plaid
-  if (r > 200 && g > 200 && b > 200) return false; // shirt
-  if (r < 45 && g < 45 && b < 45) return false; // hair/shoes
+  // Red plaid (high R vs G/B, or saturated red)
+  if (r > 100 && r > g + 25 && r > b + 25) return false;
+  if (r > 140 && g < 90 && b < 90) return false;
+  // Near-white shirt / highlights
+  if (r > 190 && g > 190 && b > 190) return false;
+  // Dark hair / shoes / black
+  if (r < 50 && g < 50 && b < 50) return false;
+  // Green-ish plaid flecks
+  if (g > r + 20 && g > b + 10) return false;
+  // Nude / beige / soft peach stocking
   const max = Math.max(r, g, b), min = Math.min(r, g, b);
-  const warm = r >= g - 5 && r >= b - 10;
-  return warm && max > 70 && min > 40 && (max - min) < 90;
+  const warm = r >= g - 8 && r >= b - 5;
+  const chroma = max - min;
+  return warm && max > 90 && min > 55 && chroma < 75 && g > 70 && b > 60;
+}
+
+/** Majority of a small UV neighbourhood must look like stocking. */
+function isStockingUv(uv) {
+  if (!albedoCtx || !albedoCanvas) return false;
+  const w = albedoCanvas.width, h = albedoCanvas.height;
+  let ok = 0, n = 0;
+  for (let dy = -2; dy <= 2; dy++) {
+    for (let dx = -2; dx <= 2; dx++) {
+      const x = Math.max(0, Math.min(w - 1, Math.floor(uv.x * w) + dx));
+      const y = Math.max(0, Math.min(h - 1, Math.floor((1 - uv.y) * h) + dy));
+      const d = albedoCtx.getImageData(x, y, 1, 1).data;
+      n++;
+      if (isStockingTexel({ r: d[0], g: d[1], b: d[2] })) ok++;
+    }
+  }
+  return ok >= Math.ceil(n * 0.7);
 }
 
 function pickStocking(ev) {
@@ -213,11 +240,15 @@ function pickStocking(ev) {
     const my = Math.max(0, Math.min(albedoCanvas.height - 1, Math.floor((1 - hit.uv.y) * albedoCanvas.height)));
     if (!legUvMask[my * albedoCanvas.width + mx]) return null;
   }
+  if (!isStockingUv(hit.uv)) return null;
   const rgb = sampleAlbedo(hit.uv);
-  if (!isStockingTexel(rgb)) return null;
+  const normal = hit.face
+    ? hit.face.normal.clone().transformDirection(hit.object.matrixWorld).normalize()
+    : new THREE.Vector3(1, 0, 0);
   return {
     point: hit.point.clone(),
     uv: hit.uv.clone(),
+    normal,
     face: hit.face,
     y: hit.point.y,
     rgb,
@@ -293,7 +324,7 @@ function buildLegUvMask() {
   console.info('[SilkAndShade] leg UV mask texels', mask.reduce((a, b) => a + b, 0));
 }
 
-/** Build a tear stamp canvas (transparent outside the silhouette). */
+/** Build a tear stamp: opaque dark hole + light rim (matches fabric preview look). */
 function makeTearStamp(strength, angleDeg, scale, seed) {
   const SF = window.SilkFabric;
   const swatch = SF.renderSwatch({ seed: seed | 0, strength, angle: angleDeg, net: false });
@@ -302,22 +333,27 @@ function makeTearStamp(strength, angleDeg, scale, seed) {
   const c = document.createElement('canvas');
   c.width = size;
   c.height = size;
-  const ctx = c.getContext('2d');
+  const ctx = c.getContext('2d', { willReadFrequently: true });
   const img = ctx.createImageData(size, size);
+  // Fabric preview: hole ~ (22,19,37), rim ~ (255,213,156). Use high-contrast opaque fill.
   for (let row = 0; row < size; row++) {
     const srcRow = size - 1 - row;
     for (let col = 0; col < size; col++) {
       const si = (srcRow * size + col) * 4;
       const di = (row * size + col) * 4;
       const r = src[si], g = src[si + 1], b = src[si + 2];
-      const isHole = r < 50 && g < 45 && b < 60;
-      const isRim = r > 200 && g > 150 && b > 100;
-      if (isHole) {
-        img.data[di] = 28; img.data[di + 1] = 12; img.data[di + 2] = 14; img.data[di + 3] = 255;
-      } else if (isRim) {
-        img.data[di] = 255; img.data[di + 1] = 236; img.data[di + 2] = 214; img.data[di + 3] = 255;
+      // Purple fabric background is ~65,57,99 — anything else in the tear band is hole/rim
+      const isFabric = r > 55 && r < 110 && g > 45 && g < 100 && b > 85;
+      const isRim = r > 180 && g > 140;
+      const isHole = !isFabric && (r < 80 || (r < 120 && g < 100 && b < 120));
+      if (isRim && !isFabric) {
+        // Gold/cream rim like the fabric preview swatch
+        img.data[di] = 255; img.data[di + 1] = 213; img.data[di + 2] = 120; img.data[di + 3] = 255;
+      } else if (isHole && !isFabric) {
+        // Near-black opening (reads as a hole on nude stockings)
+        img.data[di] = 12; img.data[di + 1] = 8; img.data[di + 2] = 16; img.data[di + 3] = 255;
       } else {
-        img.data[di + 3] = 0;
+        img.data[di] = 0; img.data[di + 1] = 0; img.data[di + 2] = 0; img.data[di + 3] = 0;
       }
     }
   }
@@ -325,86 +361,150 @@ function makeTearStamp(strength, angleDeg, scale, seed) {
   return { canvas: c, dimensions: swatch.dimensions };
 }
 
-function stampTearAtUv(uv, strength, angleDeg, scale) {
-  if (!albedoCtx || !albedoCanvas) return false;
+
+/**
+ * Apply a visible tear at a stocking hit.
+ * Uses a world-space DecalGeometry because Tripo UV islands for legs are tiny (~20px),
+ * so albedo stamping alone is almost invisible on-screen.
+ * `hit` may be a UV-only call from tests; prefer passing {point, normal, uv}.
+ */
+function stampTearAtUv(uvOrHit, strength, angleDeg, scale, maybeNormal) {
+  let uv = uvOrHit;
+  let point = null;
+  let normal = null;
+  if (uvOrHit && uvOrHit.isVector2) {
+    uv = uvOrHit;
+  } else if (uvOrHit && uvOrHit.uv) {
+    uv = uvOrHit.uv;
+    point = uvOrHit.point;
+    normal = uvOrHit.normal;
+  }
+  if (!bodyMesh || !window.SilkFabric) return false;
+
   const seed = (seedCounter++ * 97 + 13) | 0;
-  const { canvas: stamp, dimensions } = makeTearStamp(strength, angleDeg, scale, seed);
+  const { canvas: stamp } = makeTearStamp(strength, angleDeg, scale, seed);
+  const tex = new THREE.CanvasTexture(stamp);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.generateMipmaps = false;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.needsUpdate = true;
 
-  tearHistory.push(albedoCtx.getImageData(0, 0, albedoCanvas.width, albedoCanvas.height));
-  if (tearHistory.length > 20) tearHistory.shift();
-
-  const w = albedoCanvas.width;
-  const h = albedoCanvas.height;
-  const cx = uv.x * w;
-  const cy = (1 - uv.y) * h;
-
-  const basePx = Math.max(70, Math.min(w, h) * 0.055 * scale);
-  const aspect = (dimensions.maxWidthMm || 20) / Math.max(1, dimensions.heightMm || 30);
-  const stampW = basePx * Math.max(0.7, Math.min(1.6, aspect * 1.2));
-  const stampH = basePx;
-
-  // Draw stamp to temp canvas, then copy only pixels inside legUvMask
-  const tmp = document.createElement('canvas');
-  tmp.width = w;
-  tmp.height = h;
-  const tctx = tmp.getContext('2d');
-  tctx.save();
-  tctx.translate(cx, cy);
-  tctx.rotate((-angleDeg * Math.PI) / 180);
-  tctx.beginPath();
-  tctx.ellipse(0, 0, stampW * 0.52, stampH * 0.52, 0, 0, Math.PI * 2);
-  tctx.clip();
-  tctx.drawImage(stamp, -stampW / 2, -stampH / 2, stampW, stampH);
-  tctx.restore();
-
-  const stamped = tctx.getImageData(
-    Math.max(0, Math.floor(cx - stampW)),
-    Math.max(0, Math.floor(cy - stampH)),
-    Math.min(w, Math.ceil(stampW * 2)),
-    Math.min(h, Math.ceil(stampH * 2)),
-  );
-  const ox = Math.max(0, Math.floor(cx - stampW));
-  const oy = Math.max(0, Math.floor(cy - stampH));
-  const dest = albedoCtx.getImageData(ox, oy, stamped.width, stamped.height);
-  for (let py = 0; py < stamped.height; py++) {
-    for (let px = 0; px < stamped.width; px++) {
-      const i = (py * stamped.width + px) * 4;
-      const a = stamped.data[i + 3];
-      if (a < 8) continue;
-      const gx = ox + px;
-      const gy = oy + py;
-      if (gx < 0 || gy < 0 || gx >= w || gy >= h) continue;
-      if (legUvMask && !legUvMask[gy * w + gx]) continue; // never paint outside leg charts
-      const da = a / 255;
-      dest.data[i] = Math.round(stamped.data[i] * da + dest.data[i] * (1 - da));
-      dest.data[i + 1] = Math.round(stamped.data[i + 1] * da + dest.data[i + 1] * (1 - da));
-      dest.data[i + 2] = Math.round(stamped.data[i + 2] * da + dest.data[i + 2] * (1 - da));
-      dest.data[i + 3] = 255;
+  // Resolve world point/normal if missing: ray toward UV is hard; use last pick or mesh sample
+  if (!point || !normal) {
+    // Find a skinned vertex near this UV on thigh/calf
+    const geo = bodyMesh.geometry;
+    const uva = geo.attributes.uv;
+    const pos = geo.attributes.position;
+    const nrm = geo.attributes.normal;
+    let best = -1, bestD = 1e9;
+    for (let i = 0; i < uva.count; i += 3) {
+      const { wThighCalf, wArm } = vertexLegWeight(i);
+      if (wThighCalf < 0.45 || wArm > 0.2) continue;
+      const du = uva.getX(i) - uv.x;
+      const dv = uva.getY(i) - uv.y;
+      const d = du * du + dv * dv;
+      if (d < bestD) { bestD = d; best = i; }
     }
+    if (best < 0) return false;
+    point = new THREE.Vector3(pos.getX(best), pos.getY(best), pos.getZ(best)).applyMatrix4(bodyMesh.matrixWorld);
+    normal = new THREE.Vector3(nrm.getX(best), nrm.getY(best), nrm.getZ(best)).transformDirection(bodyMesh.matrixWorld).normalize();
   }
-  albedoCtx.putImageData(dest, ox, oy);
 
-  albedoTexture.needsUpdate = true;
-  if (bodyMesh) {
-    const mat = Array.isArray(bodyMesh.material) ? bodyMesh.material[0] : bodyMesh.material;
-    if (mat) mat.needsUpdate = true;
+  // Orient decal: Z along surface normal, Y along pull direction projected on tangent plane
+  const n = normal.clone().normalize();
+  // Prefer outward normal toward camera (+X)
+  if (n.x < 0) n.negate();
+  const rad = (angleDeg * Math.PI) / 180;
+  let up = new THREE.Vector3(0, 1, 0);
+  let tangent = new THREE.Vector3().crossVectors(up, n);
+  if (tangent.lengthSq() < 1e-6) tangent.set(0, 0, 1);
+  tangent.normalize();
+  const bitangent = new THREE.Vector3().crossVectors(n, tangent).normalize();
+  const pull = tangent.clone().multiplyScalar(Math.cos(rad)).add(bitangent.clone().multiplyScalar(Math.sin(rad))).normalize();
+  const yAxis = pull;
+  const xAxis = new THREE.Vector3().crossVectors(yAxis, n).normalize();
+  const zAxis = n;
+  const basis = new THREE.Matrix4().makeBasis(xAxis, yAxis, zAxis);
+  const orientation = new THREE.Euler().setFromRotationMatrix(basis);
+
+  // World size — clearly readable on the thigh
+  const size = new THREE.Vector3(0.08 * scale, 0.12 * scale, 0.06);
+
+  bodyMesh.updateMatrixWorld(true);
+  let geometry;
+  try {
+    geometry = new DecalGeometry(bodyMesh, point.clone(), orientation, size);
+  } catch (err) {
+    console.warn('DecalGeometry failed', err);
+    tex.dispose();
+    return false;
   }
-  try { renderer.initTexture(albedoTexture); } catch (_) {}
+  if (!geometry.attributes.position || geometry.attributes.position.count < 3) {
+    geometry.dispose();
+    tex.dispose();
+    return false;
+  }
+
+  const material = new THREE.MeshBasicMaterial({
+    map: tex,
+    transparent: true,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -4,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+  });
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.renderOrder = 10;
+  scene.add(mesh);
+  decalMeshes.push({ mesh, geometry, material, texture: tex });
+
+  // Also try a small albedo stamp for persistence when orbiting (best-effort)
+  if (uv && albedoCtx) {
+    tearHistory.push(albedoCtx.getImageData(0, 0, albedoCanvas.width, albedoCanvas.height));
+    if (tearHistory.length > 20) tearHistory.shift();
+  } else {
+    tearHistory.push(null); // undo still pops decal
+  }
+
+  console.info('[SilkAndShade] decal tear at', point.toArray(), 'tris', geometry.attributes.position.count / 3);
   return true;
 }
 
+function clearDecals() {
+  while (decalMeshes.length) {
+    const d = decalMeshes.pop();
+    scene.remove(d.mesh);
+    d.geometry.dispose();
+    d.material.dispose();
+    d.texture.dispose();
+  }
+}
+
 function clearTears() {
-  if (!albedoCtx || !albedoBackup) return;
-  albedoCtx.putImageData(albedoBackup, 0, 0);
-  albedoTexture.needsUpdate = true;
+  clearDecals();
+  if (albedoCtx && albedoBackup) {
+    albedoCtx.putImageData(albedoBackup, 0, 0);
+    albedoTexture.needsUpdate = true;
+  }
   tearHistory.length = 0;
 }
 
 function undoTear() {
-  if (!albedoCtx || !tearHistory.length) return;
+  if (decalMeshes.length) {
+    const d = decalMeshes.pop();
+    scene.remove(d.mesh);
+    d.geometry.dispose();
+    d.material.dispose();
+    d.texture.dispose();
+  }
+  if (!tearHistory.length) return;
   const prev = tearHistory.pop();
-  albedoCtx.putImageData(prev, 0, 0);
-  albedoTexture.needsUpdate = true;
+  if (prev && albedoCtx) {
+    albedoCtx.putImageData(prev, 0, 0);
+    albedoTexture.needsUpdate = true;
+  }
 }
 
 function setTearMode(on) {
@@ -453,7 +553,13 @@ function onPointerUp(ev) {
   if (Math.hypot(dx, dy) >= MIN_DRAG_PX) angle = (Math.atan2(dy, dx) * 180) / Math.PI;
   const strength = parseFloat(strengthInput.value);
   const scale = parseFloat(scaleInput.value);
-  const ok = stampTearAtUv(dragStart.hit.uv, strength, angle, scale);
+  const hit = dragStart.hit;
+  // Recompute normal at hit for decal
+  const ok = stampTearAtUv({
+    uv: hit.uv,
+    point: hit.point,
+    normal: hit.normal || new THREE.Vector3(1, 0, 0),
+  }, strength, angle, scale);
   setHint(ok ? '已加上破口。可以繼續拖，或者撳「清除全部」。' : '寫入破口失敗');
   dragging = false;
   dragStart = null;
@@ -509,23 +615,55 @@ function frameObject(obj) {
 }
 
 
-/** Lower both upper arms from T-pose toward the sides (reference: arms relaxed). */
+/** Aim upper arms downward beside the torso (reference: relaxed hang). */
 function poseArmsDown() {
   if (!bodyMesh || !bodyMesh.skeleton) return;
   const bones = bodyMesh.skeleton.bones;
   const byName = Object.fromEntries(bones.map((b) => [b.name, b]));
-  const L = byName.L_Upperarm;
-  const R = byName.R_Upperarm;
-  // Empirically: local Z swing folds T-pose arms down beside the torso on this Tripo rig.
-  if (L) L.rotateZ(THREE.MathUtils.degToRad(-112));
-  if (R) R.rotateZ(THREE.MathUtils.degToRad(112));
-  const LF = byName.L_Forearm;
-  const RF = byName.R_Forearm;
-  if (LF) LF.rotateY(THREE.MathUtils.degToRad(10));
-  if (RF) RF.rotateY(THREE.MathUtils.degToRad(-10));
+
+  /**
+   * Rotate `bone` so the vector bone→child points along `worldTargetDir`.
+   * Uses a world-space swing, then converts into the bone's parent local space.
+   */
+  function aimChildToward(bone, child, worldTargetDir) {
+    if (!bone || !child) return;
+    bone.updateWorldMatrix(true, false);
+    child.updateWorldMatrix(true, false);
+    const bonePos = new THREE.Vector3().setFromMatrixPosition(bone.matrixWorld);
+    const childPos = new THREE.Vector3().setFromMatrixPosition(child.matrixWorld);
+    const currentDir = childPos.sub(bonePos).normalize();
+    const target = worldTargetDir.clone().normalize();
+    if (currentDir.lengthSq() < 1e-8) return;
+    const q = new THREE.Quaternion().setFromUnitVectors(currentDir, target);
+    // Apply swing in world space, then bake into local quaternion
+    const worldQ = bone.getWorldQuaternion(new THREE.Quaternion());
+    const parent = bone.parent;
+    const parentWorldQ = parent
+      ? parent.getWorldQuaternion(new THREE.Quaternion())
+      : new THREE.Quaternion();
+    const newWorldQ = q.multiply(worldQ);
+    const localQ = parentWorldQ.clone().invert().multiply(newWorldQ);
+    bone.quaternion.copy(localQ);
+    bone.updateMatrix();
+    bone.updateWorldMatrix(true, true);
+  }
+
+  // Character faces +X; left = -Z, right = +Z, down = -Y.
+  // Forward (+X) keeps arms in front of the back plane; outward (±Z) clears the hips.
+  const leftDir = new THREE.Vector3(0.10, -1, -0.12).normalize();
+  const rightDir = new THREE.Vector3(0.10, -1, 0.12).normalize();
+
+  aimChildToward(byName.L_Upperarm, byName.L_Forearm || byName.L_Hand, leftDir);
+  aimChildToward(byName.R_Upperarm, byName.R_Forearm || byName.R_Hand, rightDir);
+
+  // Leave forearm bind deltas — only a tiny ease so hands aren't stiff
+  if (byName.L_Forearm) byName.L_Forearm.rotateX(THREE.MathUtils.degToRad(8));
+  if (byName.R_Forearm) byName.R_Forearm.rotateX(THREE.MathUtils.degToRad(8));
+
   bodyMesh.skeleton.update();
   bodyMesh.updateMatrixWorld(true);
 }
+
 
 function prepareAlbedo(mesh) {
   const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
@@ -546,6 +684,9 @@ function prepareAlbedo(mesh) {
   albedoTexture = new THREE.CanvasTexture(albedoCanvas);
   albedoTexture.colorSpace = THREE.SRGBColorSpace;
   albedoTexture.flipY = false; // glTF
+  albedoTexture.generateMipmaps = false;
+  albedoTexture.minFilter = THREE.LinearFilter;
+  albedoTexture.magFilter = THREE.LinearFilter;
   albedoTexture.needsUpdate = true;
   // Preserve wrapping/filtering from original when possible
   if (mat.map.wrapS != null) albedoTexture.wrapS = mat.map.wrapS;
@@ -615,7 +756,8 @@ window.__silk = {
   get bodyMesh() { return bodyMesh; },
   get albedoCanvas() { return albedoCanvas; },
   stampTearAtUv, clearTears, undoTear, setTearMode, pickStocking,
-  faceIsStocking, buildLegUvMask, poseArmsDown,
+  faceIsStocking, isStockingUv, buildLegUvMask, poseArmsDown,
   get legUvMask() { return legUvMask; },
+  get decalCount() { return decalMeshes.length; },
   STOCKING_Y_MIN, STOCKING_Y_MAX, tearHistory,
 };
