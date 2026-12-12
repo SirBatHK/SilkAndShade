@@ -140,3 +140,23 @@ button:active { transform: translateY(1px); }
   .top h1 { font-size: 0.95rem; }
   .card { padding: 10px 12px; }
 }
+
+.clothing {
+  margin: 4px 0 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
+.clothing h2 {
+  margin: 0 0 8px; font-size: 0.78rem; font-weight: 650;
+  color: var(--muted); letter-spacing: 0.04em;
+}
+.clothing .check {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 0.86rem; margin: 6px 0; cursor: pointer;
+}
+.clothing .check input {
+  width: 1.05rem; height: 1.05rem; accent-color: var(--accent);
+}
+.clothing-note {
+  margin: 6px 0 0; font-size: 0.72rem; color: var(--muted); line-height: 1.4;
+}

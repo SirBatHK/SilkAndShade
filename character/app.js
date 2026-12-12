@@ -17,6 +17,8 @@ const strengthOut = document.getElementById('strengthOut');
 const scaleInput = document.getElementById('scale');
 const scaleOut = document.getElementById('scaleOut');
 const modeBtn = document.getElementById('mode');
+const toggleShirt = document.getElementById('toggleShirt');
+const toggleSkirt = document.getElementById('toggleSkirt');
 
 const BG = 0xe8e6e1;
 // World-space stocking band after Tripo + Root bone (feet ~0, hip ~0.58)
@@ -99,6 +101,12 @@ let albedoBackup = null; // ImageData snapshot of clean albedo
 let legUvMask = null; // Uint8Array w*h, 1 = stocking/leg texel
 const tearHistory = []; // ImageData snapshots for undo
 const decalMeshes = []; // world-space tear decals (visible on tiny UV islands)
+let clothingParts = null; // { shirtFaces, skirtFaces, ... materials, hipFill }
+let removeShirt = false;
+let removeSkirt = false;
+const MAT_ORIG = 0;
+const MAT_SKIN = 1;
+const MAT_HIDE = 2;
 let seedCounter = 100;
 let tearMode = false;
 let dragging = false;
@@ -588,6 +596,20 @@ scaleInput.addEventListener('input', () => {
   scaleOut.textContent = parseFloat(scaleInput.value).toFixed(2);
 });
 modeBtn.addEventListener('click', () => setTearMode(!tearMode));
+if (toggleShirt) {
+  toggleShirt.addEventListener('change', () => {
+    removeShirt = !!toggleShirt.checked;
+    applyClothingState();
+    setHint(removeShirt ? '已除去衫（平滑膚色身體）' : '已着返衫');
+  });
+}
+if (toggleSkirt) {
+  toggleSkirt.addEventListener('change', () => {
+    removeSkirt = !!toggleSkirt.checked;
+    applyClothingState();
+    setHint(removeSkirt ? '已除去裙（平滑髖部）' : '已着返裙');
+  });
+}
 document.getElementById('clear').addEventListener('click', () => { clearTears(); setHint('已清除破口'); });
 document.getElementById('undo').addEventListener('click', () => { undoTear(); setHint('已撤銷'); });
 document.getElementById('reset').addEventListener('click', () => {
@@ -665,6 +687,296 @@ function poseArmsDown() {
 }
 
 
+
+/** Welded connected components → face rank (0 = largest). */
+function computeFaceComponents(geometry) {
+  const pos = geometry.attributes.position;
+  const index = geometry.index;
+  const nVert = pos.count;
+  const keyOf = (i) => {
+    const x = Math.round(pos.getX(i) * 1e5);
+    const y = Math.round(pos.getY(i) * 1e5);
+    const z = Math.round(pos.getZ(i) * 1e5);
+    return `${x},${y},${z}`;
+  };
+  const weld = new Int32Array(nVert);
+  const map = new Map();
+  let weldCount = 0;
+  for (let i = 0; i < nVert; i++) {
+    const k = keyOf(i);
+    if (map.has(k)) weld[i] = map.get(k);
+    else { map.set(k, weldCount); weld[i] = weldCount++; }
+  }
+  const parent = new Int32Array(weldCount);
+  for (let i = 0; i < weldCount; i++) parent[i] = i;
+  const find = (a) => { while (parent[a] !== a) { parent[a] = parent[parent[a]]; a = parent[a]; } return a; };
+  const uni = (a, b) => { a = find(a); b = find(b); if (a !== b) parent[b] = a; };
+  const nFace = index.count / 3;
+  for (let t = 0; t < index.count; t += 3) {
+    uni(weld[index.getX(t)], weld[index.getX(t + 1)]);
+    uni(weld[index.getX(t + 1)], weld[index.getX(t + 2)]);
+  }
+  const comps = [];
+  const rootTo = new Map();
+  for (let t = 0; t < nFace; t++) {
+    const r = find(weld[index.getX(t * 3)]);
+    if (!rootTo.has(r)) {
+      rootTo.set(r, comps.length);
+      comps.push({
+        tris: 0, faces: [],
+        ymin: Infinity, ymax: -Infinity,
+        zmin: Infinity, zmax: -Infinity,
+        xmin: Infinity, xmax: -Infinity,
+      });
+    }
+    comps[rootTo.get(r)].tris++;
+    comps[rootTo.get(r)].faces.push(t);
+  }
+  for (let i = 0; i < nVert; i++) {
+    const c = comps[rootTo.get(find(weld[i]))];
+    const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+    c.xmin = Math.min(c.xmin, x); c.xmax = Math.max(c.xmax, x);
+    c.ymin = Math.min(c.ymin, y); c.ymax = Math.max(c.ymax, y);
+    c.zmin = Math.min(c.zmin, z); c.zmax = Math.max(c.zmax, z);
+  }
+  comps.sort((a, b) => b.tris - a.tris);
+  const faceToRank = new Int32Array(nFace);
+  for (let r = 0; r < comps.length; r++) {
+    for (const t of comps[r].faces) faceToRank[t] = r;
+  }
+  return { comps, faceToRank };
+}
+
+/** Identify shirt (wide sleeves) and skirt (hip band) from component stats. */
+function identifyClothing(comps) {
+  let shirt = -1, skirt = -1;
+  let bestShirt = -1, bestSkirt = -1;
+  for (let i = 0; i < comps.length; i++) {
+    const c = comps[i];
+    const zSpan = c.zmax - c.zmin;
+    const yMid = (c.ymin + c.ymax) * 0.5;
+    const xSpan = c.xmax - c.xmin;
+    // Shirt: torso height, very wide in Z (sleeves in T-pose)
+    if (c.ymin > 0.55 && c.ymax < 0.95 && zSpan > 0.5 && c.tris > 4000) {
+      if (zSpan > bestShirt) { bestShirt = zSpan; shirt = i; }
+    }
+    // Skirt: around hips, moderate width, not legs
+    if (yMid > 0.45 && yMid < 0.65 && c.ymin > 0.4 && c.ymax < 0.75 && zSpan < 0.35 && xSpan > 0.12 && c.tris > 1500 && c.tris < 6000) {
+      if (c.tris > bestSkirt) { bestSkirt = c.tris; skirt = i; }
+    }
+  }
+  return { shirt, skirt };
+}
+
+function sampleSkinColor(mesh, faceToRank, bodyRank, legRank) {
+  const geo = mesh.geometry;
+  const uv = geo.attributes.uv;
+  const index = geo.index;
+  if (!albedoCtx || !albedoCanvas) return new THREE.Color(0xf0c4b0);
+  const W = albedoCanvas.width, H = albedoCanvas.height;
+  const pick = (rank, n) => {
+    const faces = [];
+    for (let t = 0; t < faceToRank.length; t++) if (faceToRank[t] === rank) faces.push(t);
+    if (!faces.length) return null;
+    let sr = 0, sg = 0, sb = 0, sc = 0;
+    // Prefer brighter warm texels
+    const samples = [];
+    for (let i = 0; i < Math.min(n, faces.length); i++) {
+      const t = faces[(i * 97 + 13) % faces.length];
+      const vi = index.getX(t * 3);
+      const u = uv.getX(vi), v = uv.getY(vi);
+      const x = Math.max(0, Math.min(W - 1, Math.floor(u * W)));
+      const y = Math.max(0, Math.min(H - 1, Math.floor((1 - v) * H)));
+      const d = albedoCtx.getImageData(x, y, 1, 1).data;
+      samples.push({ r: d[0], g: d[1], b: d[2], lum: d[0] * 0.5 + d[1] * 0.35 + d[2] * 0.15 });
+    }
+    samples.sort((a, b) => b.lum - a.lum);
+    const top = samples.slice(0, Math.max(5, Math.floor(samples.length * 0.35)));
+    for (const s of top) { sr += s.r; sg += s.g; sb += s.b; sc++; }
+    return sc ? { r: sr / sc, g: sg / sc, b: sb / sc } : null;
+  };
+  const body = bodyRank >= 0 ? pick(bodyRank, 120) : null;
+  const legs = legRank >= 0 ? pick(legRank, 80) : null;
+  // Bias toward body (face/neck) which is less sheer than stockings
+  let r, g, b;
+  if (body && legs) {
+    r = body.r * 0.7 + legs.r * 0.3;
+    g = body.g * 0.7 + legs.g * 0.3;
+    b = body.b * 0.7 + legs.b * 0.3;
+  } else if (body) { r = body.r; g = body.g; b = body.b; }
+  else if (legs) { r = legs.r; g = legs.g; b = legs.b; }
+  else { return new THREE.Color(0xf0c4b0); }
+  // Blend toward a known fair anime skin so ACES won't blow it to chalk white
+  const target = { r: 232, g: 186, b: 168 }; // warm peach
+  r = r * 0.35 + target.r * 0.65;
+  g = g * 0.35 + target.g * 0.65;
+  b = b * 0.35 + target.b * 0.65;
+  // Keep mid luminance (~0.55–0.7) so highlights don't clip
+  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  if (lum > 200) {
+    const s = 190 / lum;
+    r *= s; g *= s; b *= s;
+  }
+  return new THREE.Color(r / 255, g / 255, b / 255);
+}
+
+/** Reorder indices into material groups: other / shirt / skirt. */
+function setupClothingParts(mesh) {
+  const g = mesh.geometry;
+  if (!g.index) return null;
+  const { comps, faceToRank } = computeFaceComponents(g);
+  const { shirt, skirt } = identifyClothing(comps);
+  console.info('[SilkAndShade] clothing comps shirt=', shirt, 'skirt=', skirt, 'nComp=', comps.length);
+  if (shirt < 0 && skirt < 0) {
+    console.warn('[SilkAndShade] could not identify shirt/skirt components');
+    return null;
+  }
+
+  const nFace = faceToRank.length;
+  const orig = g.index.array;
+  const other = [], shirtIdx = [], skirtIdx = [];
+  for (let t = 0; t < nFace; t++) {
+    const a = orig[t * 3], b = orig[t * 3 + 1], c = orig[t * 3 + 2];
+    if (t && false) {}
+    if (shirt >= 0 && faceToRank[t] === shirt) shirtIdx.push(a, b, c);
+    else if (skirt >= 0 && faceToRank[t] === skirt) skirtIdx.push(a, b, c);
+    else other.push(a, b, c);
+  }
+
+  const merged = new Uint32Array(other.length + shirtIdx.length + skirtIdx.length);
+  merged.set(other, 0);
+  merged.set(shirtIdx, other.length);
+  merged.set(skirtIdx, other.length + shirtIdx.length);
+  g.setIndex(new THREE.BufferAttribute(merged, 1));
+  g.clearGroups();
+  // material slots: 0=original textured, 1=skin, 2=hidden
+  // We'll assign groups dynamically in applyClothingState
+  const ranges = {
+    other: { start: 0, count: other.length },
+    shirt: { start: other.length, count: shirtIdx.length },
+    skirt: { start: other.length + shirtIdx.length, count: skirtIdx.length },
+  };
+
+  const origMat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+  let bodyRank = -1, legRank = 0;
+  for (let i = 0; i < comps.length; i++) {
+    if (i === shirt || i === skirt) continue;
+    const c = comps[i];
+    const zSpan = c.zmax - c.zmin;
+    // Face/neck/upper chest: high Y, narrow Z
+    if (c.ymin > 0.7 && zSpan < 0.15 && c.tris > 2000) { bodyRank = i; break; }
+  }
+  if (bodyRank < 0) {
+    for (let i = 0; i < comps.length; i++) {
+      if (i !== shirt && i !== skirt && comps[i].ymax > 0.9) { bodyRank = i; break; }
+    }
+  }
+  let skinColor = sampleSkinColor(mesh, faceToRank, bodyRank, legRank);
+  // Guarantee a readable peach under ACES (sampled face texels alone go chalk-white)
+  {
+    const peach = new THREE.Color(0xe8b49a);
+    skinColor = skinColor.clone().lerp(peach, 0.55);
+    console.info('[SilkAndShade] skin', '#' + skinColor.getHexString());
+  }
+  const skinMat = new THREE.MeshStandardMaterial({
+    color: skinColor,
+    roughness: 0.78,
+    metalness: 0.0,
+    side: THREE.DoubleSide,
+  });
+  const hideMat = new THREE.MeshBasicMaterial({
+    visible: false,
+    transparent: true,
+    opacity: 0,
+    depthWrite: false,
+  });
+
+  // Hip fill: modest smooth lathe body bridging stocking top ↔ shirt hem
+  const skirtComp = skirt >= 0 ? comps[skirt] : null;
+  let hipFill = null;
+  if (skirtComp) {
+    const y0 = 0.54; // near stocking / upper thigh
+    const y1 = 0.66; // near shirt hem
+    const yMid = (y0 + y1) * 0.5;
+    // Character axes: X depth, Y up, Z side
+    const halfSide = Math.max(0.048, (skirtComp.zmax - skirtComp.zmin) * 0.22);
+    const halfDepth = Math.max(0.038, (skirtComp.xmax - skirtComp.xmin) * 0.32);
+    // Profile in XY (x=radius, y=height), spun around Y — then scale Z for depth
+    const profile = [
+      new THREE.Vector2(halfSide * 0.55, -0.55), // bottom (toward legs)
+      new THREE.Vector2(halfSide * 0.85, -0.25),
+      new THREE.Vector2(halfSide * 1.00, 0.00),  // widest hip
+      new THREE.Vector2(halfSide * 0.92, 0.28),
+      new THREE.Vector2(halfSide * 0.70, 0.55), // top (toward waist)
+    ];
+    const geo = new THREE.LatheGeometry(profile, 32);
+    geo.scale(1, (y1 - y0), halfDepth / halfSide); // squash depth
+    geo.computeVertexNormals();
+    const hipMat = new THREE.MeshStandardMaterial({
+      color: skinColor,
+      roughness: 0.72,
+      metalness: 0.0,
+      side: THREE.DoubleSide,
+    });
+    hipFill = new THREE.Mesh(geo, hipMat);
+    hipFill.position.set(
+      (skirtComp.xmin + skirtComp.xmax) * 0.5 + 0.005,
+      yMid,
+      (skirtComp.zmin + skirtComp.zmax) * 0.5,
+    );
+    hipFill.castShadow = true;
+    hipFill.receiveShadow = true;
+    hipFill.visible = false;
+    hipFill.name = 'hipFill';
+    mesh.add(hipFill);
+  }
+
+  mesh.material = [origMat, skinMat, hideMat];
+  clothingParts = {
+    ranges,
+    shirtRank: shirt,
+    skirtRank: skirt,
+    skinMat,
+    hideMat,
+    origMat,
+    hipFill,
+    skinColor,
+    comps,
+  };
+  applyClothingState();
+  return clothingParts;
+}
+
+function applyClothingState() {
+  if (!clothingParts || !bodyMesh) return;
+  const g = bodyMesh.geometry;
+  const { ranges, hipFill, skinMat, skinColor } = clothingParts;
+  g.clearGroups();
+  if (ranges.other.count) g.addGroup(ranges.other.start, ranges.other.count, MAT_ORIG);
+  // Shirt kept as geometry but recolored to smooth skin (arms stay connected; modest, no extra anatomy)
+  if (ranges.shirt.count) {
+    g.addGroup(ranges.shirt.start, ranges.shirt.count, removeShirt ? MAT_SKIN : MAT_ORIG);
+  }
+  if (ranges.skirt.count) {
+    g.addGroup(ranges.skirt.start, ranges.skirt.count, removeSkirt ? MAT_HIDE : MAT_ORIG);
+  }
+  if (hipFill) {
+    hipFill.visible = !!removeSkirt;
+    if (hipFill.material && skinColor) {
+      hipFill.material.color.copy(skinColor);
+    }
+  }
+  // Ensure skin material stays a readable mid peach (not chalk white under ACES)
+  if (skinMat && skinColor) {
+    skinMat.color.copy(skinColor);
+    skinMat.roughness = 0.78;
+    skinMat.metalness = 0;
+    skinMat.map = null;
+  }
+  bodyMesh.material = [clothingParts.origMat, clothingParts.skinMat, clothingParts.hideMat];
+}
+
+
 function prepareAlbedo(mesh) {
   const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
   if (!mat || !mat.map || !mat.map.image) {
@@ -694,6 +1006,7 @@ function prepareAlbedo(mesh) {
   mat.map = albedoTexture;
   mat.needsUpdate = true;
   buildLegUvMask();
+  setupClothingParts(mesh);
 }
 
 function prepareMesh(root) {
@@ -756,7 +1069,12 @@ window.__silk = {
   get bodyMesh() { return bodyMesh; },
   get albedoCanvas() { return albedoCanvas; },
   stampTearAtUv, clearTears, undoTear, setTearMode, pickStocking,
-  faceIsStocking, isStockingUv, buildLegUvMask, poseArmsDown,
+  faceIsStocking, isStockingUv, buildLegUvMask, poseArmsDown, applyClothingState,
+  get clothingParts() { return clothingParts; },
+  get removeShirt() { return removeShirt; },
+  set removeShirt(v) { removeShirt = !!v; if (toggleShirt) toggleShirt.checked = removeShirt; applyClothingState(); },
+  get removeSkirt() { return removeSkirt; },
+  set removeSkirt(v) { removeSkirt = !!v; if (toggleSkirt) toggleSkirt.checked = removeSkirt; applyClothingState(); },
   get legUvMask() { return legUvMask; },
   get decalCount() { return decalMeshes.length; },
   STOCKING_Y_MIN, STOCKING_Y_MAX, tearHistory,

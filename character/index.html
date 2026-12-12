@@ -51,6 +51,12 @@
         <output id="scaleOut" for="scale">1.00</output>
         <input id="scale" type="range" min="0.5" max="2" step="0.05" value="1">
       </div>
+      <div class="clothing" aria-label="衣著">
+        <h2>衣著</h2>
+        <label class="check"><input type="checkbox" id="toggleShirt"> 除去衫</label>
+        <label class="check"><input type="checkbox" id="toggleSkirt"> 除去裙</label>
+        <p class="clothing-note">預設着返衫同裙。除去衫會將上身改成平滑膚色（保留手臂外形，冇額外解剖細節）；除去裙會隱藏裙並補上平滑髖部。</p>
+      </div>
       <div class="actions">
         <button type="button" id="undo" class="ghost">撤銷上一破口</button>
         <button type="button" id="clear">清除全部</button>
